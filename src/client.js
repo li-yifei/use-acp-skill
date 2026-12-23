@@ -37,100 +37,65 @@ export class AcpCodeClient {
      */
     async connect() {
         const stream = await this.server.start();
-        this.connection = new ClientSideConnection((_agent) => this.sessionClient, stream);
-        // Initialize with timeout
-        const initPromise = this.connection.initialize({
-            protocolVersion: PROTOCOL_VERSION,
-            clientCapabilities: {
-                fs: {
-                    readTextFile: true,
-                    writeTextFile: true,
+        try {
+            this.connection = new ClientSideConnection((_agent) => this.sessionClient, stream);
+            await this.withTimeout(this.connection.initialize({
+                protocolVersion: PROTOCOL_VERSION,
+                clientCapabilities: {
+                    fs: {
+                        readTextFile: true,
+                        writeTextFile: true,
+                    },
                 },
-            },
-        });
-        const timeoutPromise = new Promise((_, reject) => {
-            setTimeout(() => reject(new ConnectionTimeoutError(this.options.timeout)), this.options.timeout);
-        });
-        await Promise.race([initPromise, timeoutPromise]);
+            }));
+        }
+        catch (error) {
+            await this.close();
+            throw error;
+        }
     }
     /**
      * Send a prompt and get the complete result.
      * Creates a new session, sends the prompt, and returns the result.
      */
     async prompt(message, options) {
-        if (!this.connection) {
-            throw new Error('Not connected. Call connect() first.');
-        }
-        // Use existing session or create a new one
-        let sessionId = options?.sessionId;
-        if (!sessionId) {
-            const session = await this.connection.newSession({
-                cwd: options?.cwd ?? this.options.cwd,
-                mcpServers: this.options.mcpServers ?? [],
-            });
-            sessionId = session.sessionId;
-        }
-        // Set up cancellation
-        if (options?.signal) {
-            const sid = sessionId;
-            options.signal.addEventListener('abort', () => {
-                if (sid) {
-                    this.connection?.cancel({ sessionId: sid });
-                }
-            }, { once: true });
-        }
-        // Clear previous events
-        this.sessionClient.clearEvents();
-        // Send the prompt
-        const result = await this.connection.prompt({
-            sessionId,
-            prompt: [{ type: 'text', text: message }],
-        });
-        // Collect text from events
-        const events = this.sessionClient.getEvents();
-        const text = events
-            .filter((e) => e.type === 'text')
-            .map(e => e.text)
-            .join('');
-        return {
-            text,
-            sessionId: sessionId,
-            stopReason: result.stopReason,
-        };
+        return this.promptStream(message, undefined, options);
     }
     /**
      * Send a prompt with streaming events via callback.
      * Returns the final PromptResult when complete.
      */
     async promptStream(message, onEvent, options) {
-        if (!this.connection) {
+        const connection = this.connection;
+        if (!connection) {
             throw new Error('Not connected. Call connect() first.');
         }
+        const signal = options?.signal;
+        signal?.throwIfAborted();
         let sessionId = options?.sessionId;
         if (!sessionId) {
-            const session = await this.connection.newSession({
+            const session = await connection.newSession({
                 cwd: options?.cwd ?? this.options.cwd,
                 mcpServers: this.options.mcpServers ?? [],
             });
             sessionId = session.sessionId;
         }
-        if (options?.signal) {
-            const sid = sessionId;
-            options.signal.addEventListener('abort', () => {
-                if (sid) {
-                    this.connection?.cancel({ sessionId: sid });
-                }
-            }, { once: true });
-        }
+        // Session setup may have finished after the caller cancelled.
+        signal?.throwIfAborted();
+        const cancel = () => {
+            // A closing transport may reject this best-effort notification.
+            void connection.cancel({ sessionId }).catch(() => {});
+        };
         this.sessionClient.clearEvents();
-        const unsubscribe = this.sessionClient.onEvent(onEvent);
+        const unsubscribe = onEvent && this.sessionClient.onEvent(onEvent);
+        signal?.addEventListener('abort', cancel, { once: true });
         try {
-            const result = await this.connection.prompt({
+            const result = await connection.prompt({
                 sessionId,
                 prompt: [{ type: 'text', text: message }],
             });
             // Emit done event
-            onEvent({ type: 'done', stopReason: result.stopReason });
+            onEvent?.({ type: 'done', stopReason: result.stopReason });
             const events = this.sessionClient.getEvents();
             const text = events
                 .filter((e) => e.type === 'text')
@@ -143,7 +108,8 @@ export class AcpCodeClient {
             };
         }
         finally {
-            unsubscribe();
+            signal?.removeEventListener('abort', cancel);
+            unsubscribe?.();
         }
     }
     /**
@@ -196,11 +162,17 @@ export class AcpCodeClient {
             updatedAt: s.updatedAt ?? undefined,
         }));
     }
-    withTimeout(promise) {
+    async withTimeout(promise) {
+        let timer;
         const timeoutPromise = new Promise((_, reject) => {
-            setTimeout(() => reject(new ConnectionTimeoutError(this.options.timeout)), this.options.timeout);
+            timer = setTimeout(() => reject(new ConnectionTimeoutError(this.options.timeout)), this.options.timeout);
         });
-        return Promise.race([promise, timeoutPromise]);
+        try {
+            return await Promise.race([promise, timeoutPromise]);
+        }
+        finally {
+            clearTimeout(timer);
+        }
     }
     /**
      * Get the underlying ACP connection (for advanced usage).
